@@ -28,10 +28,10 @@ if not SUPABASE_URL or not SUPABASE_KEY:
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 # Supabase schema:
-#   user(id uuid, email text, role text)
-#   events(id uuid, organizer uuid, title text, capacity int2, status text)
-#   registrations(id text, user_at uuid, event_at uuid, created_at timestamptz)
-USERS_TABLE = "user"
+#   users(id uuid, email text, role text)
+#   events(id uuid, organizer_id uuid, title text, capacity int4, status text)
+#   registrations(id uuid, user_id uuid, event_id uuid, created_at timestamptz)
+USERS_TABLE = "users"
 EVENTS_TABLE = "events"
 REGISTRATIONS_TABLE = "registrations"
 
@@ -53,6 +53,8 @@ def api_error_response(error: APIError):
         return jsonify({"error": message}), 400
     if code == "22P02":
         return jsonify({"error": "Invalid input syntax", "details": message}), 400
+    if code == "42501":
+        return jsonify({"error": message, "code": code}), 403
     return jsonify({"error": message}), 500
 
 
@@ -75,22 +77,24 @@ def index():
 
 # ---------------------------------------------------------------------------
 # GET /api/events — Browse events
-# Optional query params: ?status=<text>&organizer=<uuid> (also accepts organizer_id)
+# Optional query params: ?status=<text>&organizer_id=<uuid>
 # ---------------------------------------------------------------------------
 @app.route("/api/events", methods=["GET"])
 def list_events():
     status = request.args.get("status")
-    organizer = request.args.get("organizer") or request.args.get("organizer_id")
+    organizer_id = request.args.get("organizer_id") or request.args.get("organizer")
 
-    if organizer and not is_valid_uuid(organizer):
-        return jsonify({"error": "organizer must be a valid UUID"}), 400
+    if organizer_id and not is_valid_uuid(organizer_id):
+        return jsonify({"error": "organizer_id must be a valid UUID"}), 400
 
     try:
-        query = supabase.table(EVENTS_TABLE).select("id, organizer, title, capacity, status")
+        query = supabase.table(EVENTS_TABLE).select(
+            "id, organizer_id, title, capacity, status"
+        )
         if status:
             query = query.eq("status", status)
-        if organizer:
-            query = query.eq("organizer", organizer)
+        if organizer_id:
+            query = query.eq("organizer_id", organizer_id)
         response = query.execute()
     except APIError as error:
         return api_error_response(error)
@@ -109,7 +113,7 @@ def get_event(event_id: str):
     try:
         event_res = (
             supabase.table(EVENTS_TABLE)
-            .select("id, organizer, title, capacity, status")
+            .select("id, organizer_id, title, capacity, status")
             .eq("id", event_id)
             .limit(1)
             .execute()
@@ -120,7 +124,7 @@ def get_event(event_id: str):
         count_res = (
             supabase.table(REGISTRATIONS_TABLE)
             .select("id", count="exact")
-            .eq("event_at", event_id)
+            .eq("event_id", event_id)
             .execute()
         )
         registered_count = (
@@ -136,26 +140,25 @@ def get_event(event_id: str):
 
 # ---------------------------------------------------------------------------
 # POST /api/registrations — Create registration (201 or 409)
-# Body: { "user_at": "<uuid>", "event_at": "<uuid>" }
-#       (also accepts "user_id" and "event_id")
+# Body: { "user_id": "<uuid>", "event_id": "<uuid>" }
 # ---------------------------------------------------------------------------
 @app.route("/api/registrations", methods=["POST"])
 def create_registration():
     payload = request.get_json(silent=True) or {}
-    user_at = payload.get("user_at") or payload.get("user_id")
-    event_at = payload.get("event_at") or payload.get("event_id")
+    user_id = payload.get("user_id") or payload.get("user_at")
+    event_id = payload.get("event_id") or payload.get("event_at")
 
-    if not user_at or not event_at:
-        return jsonify({"error": "user_at and event_at are required"}), 400
+    if not user_id or not event_id:
+        return jsonify({"error": "user_id and event_id are required"}), 400
 
-    if not is_valid_uuid(user_at) or not is_valid_uuid(event_at):
-        return jsonify({"error": "user_at and event_at must be valid UUIDs"}), 400
+    if not is_valid_uuid(user_id) or not is_valid_uuid(event_id):
+        return jsonify({"error": "user_id and event_id must be valid UUIDs"}), 400
 
     try:
         event_res = (
             supabase.table(EVENTS_TABLE)
-            .select("id, organizer, title, capacity, status")
-            .eq("id", event_at)
+            .select("id, organizer_id, title, capacity, status")
+            .eq("id", event_id)
             .limit(1)
             .execute()
         )
@@ -163,12 +166,20 @@ def create_registration():
             return jsonify({"error": "Event not found"}), 404
 
         event = event_res.data[0]
+        if str(event.get("status", "")).strip().lower() in (
+            "closed",
+            "cancelled",
+            "canceled",
+            "completed",
+            "ended",
+        ):
+            return jsonify({"error": "Event is closed and not accepting registrations"}), 409
 
         existing_res = (
             supabase.table(REGISTRATIONS_TABLE)
             .select("id")
-            .eq("user_at", user_at)
-            .eq("event_at", event_at)
+            .eq("user_id", user_id)
+            .eq("event_id", event_id)
             .limit(1)
             .execute()
         )
@@ -180,7 +191,7 @@ def create_registration():
             count_res = (
                 supabase.table(REGISTRATIONS_TABLE)
                 .select("id", count="exact")
-                .eq("event_at", event_at)
+                .eq("event_id", event_id)
                 .execute()
             )
             current_count = (
@@ -189,12 +200,10 @@ def create_registration():
             if current_count >= capacity:
                 return jsonify({"error": "Event is at full capacity"}), 409
 
-        # Explicitly supply `id` (text PK) and `created_at` (timestamptz)
-        # so inserts succeed even if the columns have no default values.
         new_row = {
             "id": str(uuid4()),
-            "user_at": user_at,
-            "event_at": event_at,
+            "user_id": user_id,
+            "event_id": event_id,
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
         insert_res = (
@@ -211,48 +220,48 @@ def create_registration():
 
 # ---------------------------------------------------------------------------
 # GET /api/me/registrations — Current user's registrations (no auth)
-# Pass ?user_at=<uuid> (or ?user_id=<uuid> or X-User-Id header)
+# Pass ?user_id=<uuid> or X-User-Id header
 # ---------------------------------------------------------------------------
 @app.route("/api/me/registrations", methods=["GET"])
 def get_my_registrations():
-    user_at = (
-        request.args.get("user_at")
-        or request.args.get("user_id")
+    user_id = (
+        request.args.get("user_id")
+        or request.args.get("user_at")
         or request.headers.get("X-User-Id")
     )
 
-    if not user_at:
+    if not user_id:
         return (
             jsonify(
                 {
                     "error": (
-                        "user_at is required. Pass ?user_at=<uuid> "
-                        "(or ?user_id=<uuid> / X-User-Id header)."
+                        "user_id is required. Pass ?user_id=<uuid> "
+                        "or X-User-Id header."
                     )
                 }
             ),
             400,
         )
 
-    if not is_valid_uuid(user_at):
-        return jsonify({"error": "user_at must be a valid UUID"}), 400
+    if not is_valid_uuid(user_id):
+        return jsonify({"error": "user_id must be a valid UUID"}), 400
 
     try:
         reg_res = (
             supabase.table(REGISTRATIONS_TABLE)
-            .select("id, user_at, event_at, created_at")
-            .eq("user_at", user_at)
+            .select("id, user_id, event_id, created_at")
+            .eq("user_id", user_id)
             .order("created_at", desc=True)
             .execute()
         )
         rows = reg_res.data or []
 
-        event_ids = list({r["event_at"] for r in rows if r.get("event_at")})
+        event_ids = list({r["event_id"] for r in rows if r.get("event_id")})
         events_by_id: dict[str, dict] = {}
         if event_ids:
             events_res = (
                 supabase.table(EVENTS_TABLE)
-                .select("id, organizer, title, capacity, status")
+                .select("id, organizer_id, title, capacity, status")
                 .in_("id", event_ids)
                 .execute()
             )
@@ -264,7 +273,7 @@ def get_my_registrations():
     result = []
     for row in rows:
         item = dict(row)
-        ev = events_by_id.get(row.get("event_at"))
+        ev = events_by_id.get(row.get("event_id"))
         if ev is not None:
             item["event"] = ev
         result.append(item)
@@ -293,14 +302,14 @@ def get_event_registrations(event_id: str):
 
         reg_res = (
             supabase.table(REGISTRATIONS_TABLE)
-            .select("id, user_at, event_at, created_at")
-            .eq("event_at", event_id)
+            .select("id, user_id, event_id, created_at")
+            .eq("event_id", event_id)
             .order("created_at", desc=False)
             .execute()
         )
         rows = reg_res.data or []
 
-        user_ids = list({r["user_at"] for r in rows if r.get("user_at")})
+        user_ids = list({r["user_id"] for r in rows if r.get("user_id")})
         users_by_id: dict[str, dict] = {}
         if user_ids:
             users_res = (
@@ -317,7 +326,7 @@ def get_event_registrations(event_id: str):
     result = []
     for row in rows:
         item = dict(row)
-        u = users_by_id.get(row.get("user_at"))
+        u = users_by_id.get(row.get("user_id"))
         if u is not None:
             item["user"] = u
         result.append(item)
